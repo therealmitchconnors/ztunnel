@@ -19,6 +19,7 @@ pub mod csr;
 mod lib;
 #[cfg(any(test, feature = "testing"))]
 pub mod mock;
+pub mod policy;
 pub mod revocation;
 mod workload;
 
@@ -33,6 +34,9 @@ use rustls::server::VerifierBuilderError;
 
 #[derive(thiserror::Error, Debug)]
 pub enum Error {
+    #[error("workload TLS policy not ready: waiting for MeshTLSConfig/mesh")]
+    PolicyNotReady,
+
     #[error("invalid root certificate: {0}")]
     InvalidRootCert(String),
 

@@ -299,6 +299,101 @@ async fn test_hbone_request() {
     run_request_test(TEST_WORKLOAD_HBONE, "").await;
 }
 
+#[cfg(any(feature = "tls-aws-lc", feature = "tls-ring"))]
+#[tokio::test]
+async fn mesh_tls_live_update() {
+    use ztunnel::test_helpers::xds::{AdsServer, mesh_response};
+    use ztunnel::xds::MESH_TLS_TYPE;
+    use ztunnel::xds::istio::workload::MeshTlsConfig;
+    use ztunnel::xds::service::discovery::v3::DeltaDiscoveryResponse;
+
+    initialize_telemetry();
+    timeout(Duration::from_secs(20), async {
+        let echo = tcp::TestServer::new(tcp::Mode::ReadWrite, 0).await;
+        let dst = helpers::with_ip(echo.address(), TEST_WORKLOAD_HBONE.parse().unwrap());
+        tokio::spawn(echo.run());
+        let (mut connections, mut cfg) = AdsServer::listen(dst.port()).await;
+        cfg.mesh_tls_policy_discovery = true;
+        let certs = new_secret_manager(Duration::from_secs(60));
+        let app = ztunnel::app::build_with_cert(Arc::new(cfg), certs.clone(), Shutdown::new())
+            .await
+            .unwrap();
+        let ta = TestApp::from((&app, certs));
+        let running = tokio::spawn(app.wait_termination());
+        let mut ads = connections.recv().await.unwrap();
+        for _ in 0..3 {
+            let req = ads.rx.recv().await.unwrap();
+            if req.type_url != MESH_TLS_TYPE {
+                ads.tx
+                    .send(Ok(DeltaDiscoveryResponse {
+                        type_url: req.type_url,
+                        nonce: "initial".into(),
+                        ..Default::default()
+                    }))
+                    .await
+                    .unwrap();
+            }
+        }
+        for _ in 0..2 {
+            assert_eq!(ads.rx.recv().await.unwrap().response_nonce, "initial");
+        }
+        assert!(ta.readiness_request().await.is_err());
+        ads.tx
+            .send(Ok(mesh_response("baseline", Default::default())))
+            .await
+            .unwrap();
+        assert!(ads.rx.recv().await.unwrap().error_detail.is_none());
+        ta.ready().await;
+        let connect = || {
+            ta.socks5_connect(
+                DestinationAddr::Ip(dst),
+                TEST_WORKLOAD_SOURCE.parse().unwrap(),
+            )
+        };
+        let mut existing = connect().await;
+        read_write_stream(&mut existing).await;
+
+        // The test workload has an ECDSA key. A new tunnel cannot use an Ed25519-only policy.
+        for (version, algorithm, reject) in [("strict", "ed25519", false), ("bad", "unknown", true)]
+        {
+            let config = MeshTlsConfig {
+                signature_algorithms: vec![algorithm.into()],
+                ..Default::default()
+            };
+            ads.tx
+                .send(Ok(mesh_response(version, config)))
+                .await
+                .unwrap();
+            assert_eq!(ads.rx.recv().await.unwrap().error_detail.is_some(), reject);
+            let mut blocked = connect().await;
+            assert_eq!(blocked.read(&mut [0u8; 1]).await.unwrap(), 0);
+            read_write_stream(&mut existing).await;
+        }
+        let dump: serde_json::Value =
+            serde_json::from_slice(&ta.admin_request_body("config_dump").await.unwrap()).unwrap();
+        assert_eq!(dump["meshTLS"]["appliedVersion"], "strict");
+        assert_eq!(dump["meshTLS"]["delivery"], "rejected");
+        assert_eq!(
+            ta.metrics()
+                .await
+                .unwrap()
+                .query_sum("istio_xds_mesh_tls_rejections_total", &HashMap::new()),
+            1
+        );
+        ads.tx
+            .send(Ok(mesh_response("reset", Default::default())))
+            .await
+            .unwrap();
+        assert!(ads.rx.recv().await.unwrap().error_detail.is_none());
+        read_write_stream(&mut connect().await).await;
+        drop(existing);
+        ta.shutdown.shutdown_now().await;
+        running.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn test_tcp_request() {
     run_request_test(TEST_WORKLOAD_TCP, "").await;

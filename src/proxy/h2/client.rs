@@ -17,6 +17,7 @@ use crate::config;
 use crate::identity::Identity;
 use crate::proxy::h2::{Teardown, TeardownCause};
 use crate::proxy::{BAGGAGE_HEADER, Error};
+use crate::tls::policy::{WorkloadTlsPolicy, WorkloadTlsPolicyStore};
 use crate::tls::revocation::{self, RevocationHandle};
 use bytes::{Buf, Bytes};
 use h2::SendStream;
@@ -47,6 +48,7 @@ pub struct H2ConnectClient {
 
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub struct WorkloadKey {
+    pub policy_generation: u64,
     pub src_id: Identity,
     pub dst_id: Vec<Identity>,
     // In theory we can just use src,dst,node. However, the dst has a check that
@@ -63,7 +65,32 @@ impl Display for WorkloadKey {
         for i in &self.dst_id {
             write!(f, "{i}")?;
         }
-        write!(f, "]")
+        write!(f, "] (TLS generation {})", self.policy_generation)
+    }
+}
+
+/// A single TLS policy for the entire attempt, including both legs of double HBONE.
+pub(crate) struct TunnelPolicy {
+    pub snapshot: Arc<WorkloadTlsPolicy>,
+    pub changes: Receiver<u64>,
+}
+
+impl TunnelPolicy {
+    pub fn new(store: &WorkloadTlsPolicyStore) -> Result<Self, Error> {
+        Ok(Self {
+            snapshot: store.snapshot()?,
+            changes: store.subscribe(),
+        })
+    }
+
+    // Hold the watch read lock through synchronous check-in or stream creation. Publication
+    // takes the write lock, so a generation cannot change between validation and use.
+    pub fn current(&self, key: &WorkloadKey) -> Result<tokio::sync::watch::Ref<'_, u64>, Error> {
+        let current = self.changes.borrow();
+        if *current != key.policy_generation || *current != self.snapshot.generation {
+            return Err(Error::StaleTlsPolicy);
+        }
+        Ok(current)
     }
 }
 
@@ -108,13 +135,14 @@ impl H2ConnectClient {
         }
     }
 
-    pub async fn send_request(
+    pub(crate) async fn send_request(
         &mut self,
         req: http::Request<()>,
+        policy: &TunnelPolicy,
     ) -> Result<(crate::proxy::h2::H2Stream, Option<Baggage>), Error> {
         let (cur, dropped1, dropped2) = crate::proxy::h2::DropCounter::acquire(&self.stream_count);
         trace!(current_streams = cur, "sending request");
-        let (send, recv, baggage) = self.internal_send(req).await?;
+        let (send, recv, baggage) = self.internal_send(req, policy).await?;
 
         let read = crate::proxy::h2::H2StreamReadHalf {
             recv_stream: recv,
@@ -134,11 +162,15 @@ impl H2ConnectClient {
     async fn internal_send(
         &mut self,
         req: Request<()>,
+        policy: &TunnelPolicy,
     ) -> Result<(SendStream<Bytes>, h2::RecvStream, Option<Baggage>), Error> {
         // "This function must return `Ready` before `send_request` is called"
         // We should always be ready though, because we make sure we don't go over the max stream limit out of band.
         futures::future::poll_fn(|cx| self.sender.poll_ready(cx)).await?;
-        let (response, stream) = self.sender.send_request(req, false)?;
+        let (response, stream) = {
+            let _generation = policy.current(&self.wl_key)?;
+            self.sender.send_request(req, false)?
+        };
         let response = response.await?;
         if response.status() != 200 {
             return Err(Error::HttpStatus(response.status()));
@@ -276,6 +308,7 @@ mod tests {
 
     fn wl_key() -> WorkloadKey {
         WorkloadKey {
+            policy_generation: 0,
             src_id: Identity::default(),
             dst_id: vec![Identity::default()],
             src: IpAddr::from([127, 0, 0, 1]),
@@ -314,7 +347,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (stream, _) = client.send_request(connect_request()).await.unwrap();
+        let policy = TunnelPolicy::new(&WorkloadTlsPolicyStore::default()).unwrap();
+        let (stream, _) = client
+            .send_request(connect_request(), &policy)
+            .await
+            .unwrap();
 
         crate::proxy::h2::tests::fail_transport(&fail, std::io::ErrorKind::TimedOut);
 
@@ -356,7 +393,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let (mut stream, _) = client.send_request(connect_request()).await.unwrap();
+        let policy = TunnelPolicy::new(&WorkloadTlsPolicyStore::default()).unwrap();
+        let (mut stream, _) = client
+            .send_request(connect_request(), &policy)
+            .await
+            .unwrap();
         stop_tx.send(()).unwrap();
 
         let err = poll_fn(|cx| Pin::new(&mut stream.read).poll_bytes(cx))

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use crate::identity::Identity;
+use crate::tls::policy::WorkloadTlsPolicy;
 use crate::tls::{Error, IdentityVerifier, OutboundConnector, ServerIdentityMatch};
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
@@ -24,13 +25,13 @@ use rustls::pki_types::pem::{PemObject, SectionKind};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig};
+use rustls::sign::{CertifiedKey, Signer, SigningKey, SingleCertAndKey};
+use rustls::{ClientConfig, CommonState, RootCertStore, ServerConfig, SignatureScheme};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tracing::warn;
 
-use crate::tls;
 use x509_parser::certificate::X509Certificate;
 use x509_parser::error::X509Result;
 
@@ -257,6 +258,41 @@ fn parse_key(key: &[u8]) -> Result<PrivateKeyDer<'static>, Error> {
         .map_err(|e| Error::CertificateParseError(format!("no PKCS#8 private key: {e}")))
 }
 
+#[derive(Debug)]
+struct PolicySigningKey {
+    key: Arc<dyn SigningKey>,
+    policy: Arc<WorkloadTlsPolicy>,
+}
+
+impl SigningKey for PolicySigningKey {
+    fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+        // Ask about one scheme at a time so the key's preferences cannot override mesh order.
+        let signer = self
+            .policy
+            .schemes
+            .iter()
+            .filter(|scheme| offered.contains(scheme))
+            .find_map(|scheme| self.key.choose_scheme(std::slice::from_ref(scheme)));
+        if signer.is_none() {
+            warn!(
+                generation = self.policy.generation,
+                key = ?self.key.algorithm(),
+                allowed = ?self.policy.schemes,
+                "no workload signature scheme compatible with local key and peer"
+            );
+        }
+        signer
+    }
+
+    fn public_key(&self) -> Option<rustls::pki_types::SubjectPublicKeyInfoDer<'_>> {
+        self.key.public_key()
+    }
+
+    fn algorithm(&self) -> rustls::SignatureAlgorithm {
+        self.key.algorithm()
+    }
+}
+
 impl WorkloadCertificate {
     pub fn new(key: &[u8], cert: &[u8], chain: Vec<&[u8]>) -> Result<WorkloadCertificate, Error> {
         let cert = parse_cert(cert)?;
@@ -373,9 +409,35 @@ impl WorkloadCertificate {
             .collect()
     }
 
+    fn cert_resolver(
+        &self,
+        policy: Arc<WorkloadTlsPolicy>,
+    ) -> Result<Arc<SingleCertAndKey>, rustls::Error> {
+        let mut certified = CertifiedKey::from_der(
+            self.cert_and_intermediates_der(),
+            self.private_key.clone_key(),
+            &crate::tls::lib::provider(),
+        )?;
+        if policy.explicit_signatures {
+            certified.key = Arc::new(PolicySigningKey {
+                key: certified.key,
+                policy,
+            });
+        }
+        Ok(Arc::new(SingleCertAndKey::from(certified)))
+    }
+
     pub fn server_config(
         &self,
         crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
+    ) -> Result<ServerConfig, Error> {
+        self.server_config_with_policy(crl_manager, WorkloadTlsPolicy::baseline())
+    }
+
+    pub fn server_config_with_policy(
+        &self,
+        crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
+        policy: Arc<WorkloadTlsPolicy>,
     ) -> Result<ServerConfig, Error> {
         let td = self.cert.identity().map(|i| match i {
             Identity::Spiffe { trust_domain, .. } => trust_domain,
@@ -400,16 +462,15 @@ impl WorkloadCertificate {
         // TODO: check if our own certificate is revoked in the CRL and log warning
         let raw_client_cert_verifier = builder.build()?;
 
-        let client_cert_verifier =
-            crate::tls::workload::TrustDomainVerifier::new(raw_client_cert_verifier, td);
-        let mut sc = ServerConfig::builder_with_provider(crate::tls::lib::provider())
-            .with_protocol_versions(tls::tls_versions())
-            .expect("server config must be valid")
+        let client_cert_verifier = crate::tls::workload::TrustDomainVerifier::new(
+            raw_client_cert_verifier,
+            td,
+            policy.clone(),
+        );
+        let mut sc = ServerConfig::builder_with_provider(policy.provider.clone())
+            .with_protocol_versions(&policy.versions)?
             .with_client_cert_verifier(client_cert_verifier)
-            .with_single_cert(
-                self.cert_and_intermediates_der(),
-                self.private_key.clone_key(),
-            )?;
+            .with_cert_resolver(self.cert_resolver(policy)?);
         sc.alpn_protocols = vec![b"h2".into()];
         Ok(sc)
     }
@@ -419,21 +480,27 @@ impl WorkloadCertificate {
         identity: ServerIdentityMatch,
         crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
     ) -> Result<ClientConfig, rustls::Error> {
+        self.client_config_with_policy(identity, crl_manager, WorkloadTlsPolicy::baseline())
+    }
+
+    pub fn client_config_with_policy(
+        &self,
+        identity: ServerIdentityMatch,
+        crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
+        policy: Arc<WorkloadTlsPolicy>,
+    ) -> Result<ClientConfig, rustls::Error> {
         let roots = self.root_store.clone();
         let verifier = IdentityVerifier {
             roots,
             identity,
             crl_manager,
+            policy: policy.clone(),
         };
-        let mut cc = ClientConfig::builder_with_provider(crate::tls::lib::provider())
-            .with_protocol_versions(tls::tls_versions())
-            .expect("client config must be valid")
+        let mut cc = ClientConfig::builder_with_provider(policy.provider.clone())
+            .with_protocol_versions(&policy.versions)?
             .dangerous() // Customer verifier is requires "dangerous" opt-in
             .with_custom_certificate_verifier(Arc::new(verifier))
-            .with_client_auth_cert(
-                self.cert_and_intermediates_der(),
-                self.private_key.clone_key(),
-            )?;
+            .with_client_cert_resolver(self.cert_resolver(policy)?);
         cc.alpn_protocols = vec![b"h2".into()];
         cc.resumption = Resumption::disabled();
         cc.enable_sni = false;
@@ -445,7 +512,20 @@ impl WorkloadCertificate {
         identity: Vec<Identity>,
         crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
     ) -> Result<OutboundConnector, Error> {
-        let cc = self.client_config(ServerIdentityMatch::OneOf(identity), crl_manager)?;
+        self.outbound_connector_with_policy(identity, crl_manager, WorkloadTlsPolicy::baseline())
+    }
+
+    pub fn outbound_connector_with_policy(
+        &self,
+        identity: Vec<Identity>,
+        crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
+        policy: Arc<WorkloadTlsPolicy>,
+    ) -> Result<OutboundConnector, Error> {
+        let cc = self.client_config_with_policy(
+            ServerIdentityMatch::OneOf(identity),
+            crl_manager,
+            policy,
+        )?;
         Ok(OutboundConnector {
             client_config: Arc::new(cc),
         })
@@ -530,6 +610,63 @@ mod test {
     use tokio_rustls::TlsAcceptor;
 
     use super::{identities, parse_cert, parse_cert_multi, parse_key};
+
+    #[cfg(any(feature = "tls-aws-lc", feature = "tls-ring"))]
+    #[test]
+    fn signature_preference_overrides_key_order() {
+        use super::{PolicySigningKey, SignatureScheme, Signer, SigningKey, WorkloadTlsPolicy};
+        use crate::xds::istio::workload::MeshTlsConfig;
+        use SignatureScheme::{RSA_PSS_SHA256, RSA_PSS_SHA384, RSA_PSS_SHA512};
+
+        #[derive(Debug)]
+        struct Key;
+        #[derive(Debug)]
+        struct Selected(SignatureScheme);
+        impl Signer for Selected {
+            fn scheme(&self) -> SignatureScheme {
+                self.0
+            }
+
+            fn sign(&self, _: &[u8]) -> Result<Vec<u8>, rustls::Error> {
+                unreachable!("only signature selection is under test")
+            }
+        }
+        impl SigningKey for Key {
+            fn algorithm(&self) -> rustls::SignatureAlgorithm {
+                rustls::SignatureAlgorithm::RSA
+            }
+
+            fn choose_scheme(&self, offered: &[SignatureScheme]) -> Option<Box<dyn Signer>> {
+                let scheme = [RSA_PSS_SHA512, RSA_PSS_SHA384, RSA_PSS_SHA256]
+                    .into_iter()
+                    .find(|s| offered.contains(s))?;
+                Some(Box::new(Selected(scheme)))
+            }
+        }
+        let key = PolicySigningKey {
+            key: Arc::new(Key),
+            policy: Arc::new(
+                WorkloadTlsPolicy::compile(MeshTlsConfig {
+                    signature_algorithms: vec![
+                        "rsa_pss_rsae_sha256".into(),
+                        "rsa_pss_rsae_sha384".into(),
+                    ],
+                    ..Default::default()
+                })
+                .unwrap(),
+            ),
+        };
+        let offered = [RSA_PSS_SHA512, RSA_PSS_SHA384, RSA_PSS_SHA256];
+        assert_eq!(
+            key.choose_scheme(&offered).unwrap().scheme(),
+            RSA_PSS_SHA256
+        );
+        assert_eq!(
+            key.choose_scheme(&offered[..2]).unwrap().scheme(),
+            RSA_PSS_SHA384
+        );
+        assert!(key.choose_scheme(&offered[..1]).is_none());
+    }
 
     // Build a self-signed leaf whose SAN extension is exactly `san_der` (a DER-encoded
     // GeneralNames sequence), then return the raw certificate DER.

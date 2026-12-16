@@ -40,7 +40,8 @@ use crate::proxy::{
 use crate::baggage::{self, Baggage};
 use crate::drain::DrainWatcher;
 use crate::drain::run_with_drain;
-use crate::proxy::h2::{H2Stream, TeardownCause, client::WorkloadKey};
+use crate::proxy::h2::client::{TunnelPolicy, WorkloadKey};
+use crate::proxy::h2::{H2Stream, TeardownCause};
 use crate::state::service::{LoadBalancerMode, Service, ServiceDescription};
 use crate::state::workload::OutboundProtocol;
 use crate::state::workload::{InboundProtocol, NetworkAddress, Workload, address::Address};
@@ -372,14 +373,34 @@ impl OutboundConnection {
         req: &Request,
         connect_timeout: Option<Duration>,
     ) -> Result<(ConnectedUpstream, Option<DerivedWorkload>), Error> {
+        self.pi.policy.ensure_ready()?;
         let cert = self
             .pi
             .local_workload_information
             .fetch_certificate()
             .await?;
         let deadline = connect_timeout.map(|timeout| tokio::time::Instant::now() + timeout);
-        // Both HBONE legs share the attempt deadline.
-        let (upgraded, _) = Box::pin(self.send_hbone_request(remote_addr, req, deadline)).await?;
+        loop {
+            let result = self
+                .connect_double_attempt(remote_addr, req, deadline, &cert)
+                .await;
+            if !matches!(result, Err(Error::StaleTlsPolicy)) {
+                return result;
+            }
+        }
+    }
+
+    async fn connect_double_attempt(
+        &self,
+        remote_addr: SocketAddr,
+        req: &Request,
+        deadline: Option<tokio::time::Instant>,
+        cert: &tls::WorkloadCertificate,
+    ) -> Result<(ConnectedUpstream, Option<DerivedWorkload>), Error> {
+        // Both HBONE legs share the attempt deadline and TLS policy snapshot.
+        let policy = TunnelPolicy::new(&self.pi.policy)?;
+        let (upgraded, _) =
+            Box::pin(self.send_hbone_request(remote_addr, req, deadline, &policy)).await?;
         // The inner tunnel's streams also report the outer tunnel's teardown, which otherwise
         // only reaches them as an opaque error from the inner TLS stream.
         let teardown = TeardownCause::nested(upgraded.teardown_cause());
@@ -390,14 +411,19 @@ impl OutboundConnection {
         // Otherwise, we would only ever reach one workload in the remote cluster.
         // We also need to abort tasks the right way to get graceful terminations.
         let wl_key = WorkloadKey {
+            policy_generation: policy.snapshot.generation,
             src_id: req.source.identity(),
             dst_id: req.final_sans.clone(),
             src: remote_addr.ip(),
             dst: req.actual_destination,
         };
 
-        let connector =
-            cert.outbound_connector(wl_key.dst_id.clone(), self.pi.crl_manager.clone())?;
+        drop(policy.current(&wl_key)?);
+        let connector = cert.outbound_connector_with_policy(
+            wl_key.dst_id.clone(),
+            self.pi.crl_manager.clone(),
+            policy.snapshot.clone(),
+        )?;
         let tls_stream = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::InnerTls,
@@ -449,7 +475,7 @@ impl OutboundConnection {
         let (inner_upgraded, baggage) = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::InnerConnect,
-            sender.send_request(http_request),
+            sender.send_request(http_request, &policy),
         )
         .await?;
 
@@ -478,8 +504,15 @@ impl OutboundConnection {
         req: &Request,
         connect_timeout: Option<Duration>,
     ) -> Result<ConnectedUpstream, Error> {
+        self.pi.policy.ensure_ready()?;
         let deadline = self.deadline_after_cert_fetch(connect_timeout).await?;
-        let (stream, _) = Box::pin(self.send_hbone_request(remote_addr, req, deadline)).await?;
+        let (stream, _) = loop {
+            let policy = TunnelPolicy::new(&self.pi.policy)?;
+            match Box::pin(self.send_hbone_request(remote_addr, req, deadline, &policy)).await {
+                Err(Error::StaleTlsPolicy) => continue,
+                result => break result?,
+            }
+        };
         Ok(ConnectedUpstream::Hbone {
             stream,
             inner_drain: None,
@@ -491,14 +524,11 @@ impl OutboundConnection {
         &self,
         connect_timeout: Option<Duration>,
     ) -> Result<Option<tokio::time::Instant>, Error> {
-        let Some(timeout) = connect_timeout else {
-            return Ok(None);
-        };
         self.pi
             .local_workload_information
             .fetch_certificate()
             .await?;
-        Ok(Some(tokio::time::Instant::now() + timeout))
+        Ok(connect_timeout.map(|timeout| tokio::time::Instant::now() + timeout))
     }
 
     /// Retries must finish before splicing: downstream bytes may be consumed here.
@@ -569,10 +599,11 @@ impl OutboundConnection {
 
     /// returns upgraded stream and peer's baggage
     async fn send_hbone_request(
-        &mut self,
+        &self,
         remote_addr: SocketAddr,
         req: &Request,
         deadline: Option<tokio::time::Instant>,
+        policy: &TunnelPolicy,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
         // This is the single cluster/single-HBONE codepath (and also the outer tunnel
         // for double HBONE). We don't need the x-istio-origin-network header here because:
@@ -580,15 +611,19 @@ impl OutboundConnection {
         // - For double HBONE outer: the gateway doesn't need origin network info
         let request = self.create_hbone_request(remote_addr, req, None);
         let pool_key = Box::new(WorkloadKey {
+            policy_generation: policy.snapshot.generation,
             src_id: req.source.identity(),
             // Clone here shouldn't be needed ideally, we could just take ownership of Request.
             dst_id: req.upstream_sans.clone(),
             src: remote_addr.ip(),
             dst: req.actual_destination,
         });
-        Box::pin(self.pool.send_request_pooled(&pool_key, request, deadline))
-            .instrument(trace_span!("outbound connect"))
-            .await
+        Box::pin(
+            self.pool
+                .send_request_pooled(&pool_key, request, deadline, policy),
+        )
+        .instrument(trace_span!("outbound connect"))
+        .await
     }
 
     async fn connect_tcp(
@@ -1087,6 +1122,7 @@ mod tests {
                 resolver: None,
                 disable_inbound_freebind: false,
                 crl_manager: None,
+                policy: Default::default(),
             }),
             id: TraceParent::new(),
             pool: WorkloadHBONEPool::new(
@@ -2245,6 +2281,7 @@ mod tests {
                 resolver: None,
                 disable_inbound_freebind: false,
                 crl_manager: None,
+                policy: Default::default(),
             }),
             id: TraceParent::new(),
             pool: WorkloadHBONEPool::new(
@@ -2355,6 +2392,7 @@ mod tests {
                 resolver: None,
                 disable_inbound_freebind: false,
                 crl_manager: None,
+                policy: Default::default(),
             }),
             id: TraceParent::new(),
             pool: WorkloadHBONEPool::new(

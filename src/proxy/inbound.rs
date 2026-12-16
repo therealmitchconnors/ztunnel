@@ -18,15 +18,11 @@ use rustls::CommonState;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
-use tls_listener::AsyncTls;
 use tokio::sync::watch;
 
 use tracing::{Instrument, debug, error, info, info_span, trace_span, warn};
 
-use super::{
-    ConnectionResult, ConnectionResultBuilder, Error, HboneAddress, LocalWorkloadInformation,
-    ResponseFlags, util,
-};
+use super::{ConnectionResult, ConnectionResultBuilder, Error, HboneAddress, ResponseFlags, util};
 use crate::baggage::{baggage_header_val, parse_baggage_header};
 use crate::identity::Identity;
 
@@ -88,10 +84,6 @@ impl Inbound {
 
     pub async fn run(self) {
         let pi = self.pi.clone();
-        let acceptor = InboundCertProvider {
-            local_workload: self.pi.local_workload_information.clone(),
-            crl_manager: self.pi.crl_manager.clone(),
-        };
 
         // Safety: we set nodelay directly in tls_server, so it is safe to convert to a normal listener.
         // Although, that is *after* the TLS handshake; in theory we may get some benefits to setting it earlier.
@@ -115,7 +107,6 @@ impl Inbound {
                 let force_shutdown = force_shutdown.clone();
                 let pi = self.pi.clone();
                 let dst = to_canonical(raw_socket.local_addr().expect("local_addr available"));
-                let acceptor = crate::tls::InboundAcceptor::new(acceptor.clone());
 
                 let socket_labels = metrics::SocketLabels {
                     reporter: Reporter::destination,
@@ -125,7 +116,8 @@ impl Inbound {
                 let serve_client = async move {
                     let _socket_guard =
                         metrics::SocketCloseGuard::new(pi.metrics.clone(), Reporter::destination);
-                    let tls = match acceptor.accept(raw_socket).await {
+                    let (tls, generation) = match Box::pin(Self::accept_tls(&pi, raw_socket)).await
+                    {
                         Ok(tls) => tls,
                         Err(e) => {
                             if crate::tls::tls_error_is_cert_revoked(&e) {
@@ -152,6 +144,7 @@ impl Inbound {
                     let cfg = pi.cfg.clone();
                     // Enforce CRL revocation on this existing connection when a CRL is configured
                     let revocation = Box::pin(Self::build_revocation(&pi, ssl, src_identity)).await;
+                    let changes = pi.policy.subscribe();
                     let request_handler = move |req| {
                         let id = Self::extract_traceparent(&req);
                         let peer = conn.src;
@@ -173,6 +166,7 @@ impl Inbound {
                         drain,
                         force_shutdown,
                         revocation,
+                        (generation, changes),
                         request_handler,
                     );
                     // This is per HBONE connection, so while would be nice to be small, at least it
@@ -194,6 +188,22 @@ impl Inbound {
             accept,
         )
         .await
+    }
+
+    async fn accept_tls(
+        pi: &ProxyInputs,
+        socket: tokio::net::TcpStream,
+    ) -> Result<(tokio_rustls::server::TlsStream<tokio::net::TcpStream>, u64), TlsError> {
+        pi.policy.ensure_ready()?;
+        let cert = pi.local_workload_information.fetch_certificate().await?;
+        let policy = pi.policy.snapshot()?;
+        let generation = policy.generation;
+        let config = cert.server_config_with_policy(pi.crl_manager.clone(), policy)?;
+        let tls = tokio_rustls::TlsAcceptor::from(Arc::new(config))
+            .accept(socket)
+            .await
+            .map_err(TlsError::Handshake)?;
+        Ok((tls, generation))
     }
 
     /// Builds this connection's CRL revocation state, or `None` when CRL enforcement is disabled.
@@ -752,24 +762,6 @@ struct InboundFlagError(Error, ResponseFlags, StatusCode);
 impl InboundFlagError {
     pub fn build(code: StatusCode, flag: ResponseFlags) -> impl Fn(Error) -> Self {
         move |err| InboundFlagError(err, flag, code)
-    }
-}
-
-#[derive(Clone)]
-struct InboundCertProvider {
-    local_workload: Arc<LocalWorkloadInformation>,
-    crl_manager: Option<Arc<tls::crl::CrlManager>>,
-}
-
-#[async_trait::async_trait]
-impl crate::tls::ServerCertProvider for InboundCertProvider {
-    async fn fetch_cert(&mut self) -> Result<Arc<rustls::ServerConfig>, TlsError> {
-        debug!(
-            identity=%self.local_workload.workload_info(),
-            "fetching cert"
-        );
-        let cert = self.local_workload.fetch_certificate().await?;
-        Ok(Arc::new(cert.server_config(self.crl_manager.clone())?))
     }
 }
 

@@ -21,6 +21,19 @@ import "google/protobuf/any.proto";
 
 option go_package="pkg/workloadapi";
 
+// Revision-wide workload TLS policy, delivered as the singleton "mesh".
+message MeshTLSConfig {
+  enum TLSProtocol {
+    TLS_AUTO = 0;
+    TLSV1_2 = 1;
+    TLSV1_3 = 2;
+  }
+  TLSProtocol min_protocol_version = 1;
+  repeated string ecdh_curves = 2;
+  repeated string cipher_suites = 3;
+  repeated string signature_algorithms = 4;
+}
+
 // Address represents a unique address.
 //
 // Address joins two sub-resources, Workload and Service, to support querying by IP address.

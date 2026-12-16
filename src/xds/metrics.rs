@@ -22,6 +22,7 @@ use crate::metrics::Recorder;
 use super::service::discovery::v3::DeltaDiscoveryResponse;
 
 pub struct Metrics {
+    pub mesh_tls_rejections: Counter,
     pub connection_terminations: Family<ConnectionTermination, Counter>,
     pub message_types: Family<TypeUrl, Counter>,
     pub total_messages_size: Family<TypeUrl, Counter>,
@@ -47,6 +48,12 @@ pub struct TypeUrl {
 
 impl Metrics {
     pub fn new(registry: &mut Registry) -> Self {
+        let mesh_tls_rejections = Counter::default();
+        registry.register(
+            "xds_mesh_tls_rejections",
+            "Rejected workload TLS policy responses",
+            mesh_tls_rejections.clone(),
+        );
         let connection_terminations = Family::default();
         registry.register(
             "xds_connection_terminations",
@@ -72,6 +79,7 @@ impl Metrics {
         );
 
         Self {
+            mesh_tls_rejections,
             connection_terminations,
             message_types: message_count,
             total_messages_size,

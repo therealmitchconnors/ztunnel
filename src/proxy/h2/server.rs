@@ -112,6 +112,7 @@ pub async fn serve_connection<F, Fut>(
     drain: DrainWatcher,
     mut force_shutdown: watch::Receiver<()>,
     mut revocation: Option<RevocationHandle>,
+    (generation, mut changes): (u64, watch::Receiver<u64>),
     handler: F,
 ) -> Result<(), Error>
 where
@@ -151,6 +152,10 @@ where
     // than the GOAWAY, which they would otherwise read as a clean close.
     let teardown = TeardownCause::default();
     let handler = |req| handler(req).map(|_| ());
+    let mut retiring = *changes.borrow_and_update() != generation;
+    if retiring {
+        conn.graceful_shutdown();
+    }
     loop {
         let drain = drain.clone();
         tokio::select! {
@@ -161,11 +166,22 @@ where
                     dropped.store(true, Ordering::Relaxed);
                     return Ok(());
                 };
-                let (request, send) = request.inspect_err(|e| {
+                let (request, mut send) = request.inspect_err(|e| {
                     if let Some(reason) = Teardown::from_transport(e) {
                         teardown.set(reason);
                     }
                 })?;
+                // Serialize admission with publication, even when accept and the watch
+                // become ready together or the policy changed during the handshake.
+                let current = changes.borrow();
+                if retiring || *current != generation {
+                    send.send_reset(h2::Reason::REFUSED_STREAM);
+                    if !retiring {
+                        conn.graceful_shutdown();
+                        retiring = true;
+                    }
+                    continue;
+                }
                 let (request, recv) = request.into_parts();
                 let req = H2Request {
                     request,
@@ -176,6 +192,11 @@ where
                 let handle = handler(req);
                 // Serve the stream in a new task
                 tokio::task::spawn(handle.in_current_span());
+            }
+            _ = changes.changed(), if !retiring => {
+                // Keep polling both the transport and CRL notifications while streams finish.
+                conn.graceful_shutdown();
+                retiring = true;
             }
             reason = &mut ping_drop_rx => {
                 // Ideally this would be a warning/error message. However, due to an issue during shutdown,
@@ -274,6 +295,7 @@ mod tests {
         let (server_io, fail) = crate::proxy::h2::tests::FailingTransport::new(server_io);
         let (_drain_trigger, drain) = drain::new();
         let (_force_tx, force_rx) = watch::channel(());
+        let (_policy_tx, policy_rx) = watch::channel(0);
         let (req_tx, mut req_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(serve_connection(
             Arc::new(crate::test_helpers::test_config()),
@@ -281,6 +303,7 @@ mod tests {
             drain,
             force_rx,
             None,
+            (0, policy_rx),
             move |req: H2Request| {
                 let _ = req_tx.send(req);
                 async {}
@@ -305,6 +328,57 @@ mod tests {
         assert!(matches!(teardown, Teardown::Transport(_)), "{teardown:?}");
     }
 
+    #[tokio::test]
+    async fn policy_change_drains_without_resetting_admitted_streams() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_trigger, drain) = drain::new();
+        let (_force, force_rx) = watch::channel(());
+        let (policy, changes) = watch::channel(1);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(serve_connection(
+            Arc::new(crate::test_helpers::test_config()),
+            server,
+            drain,
+            force_rx,
+            None,
+            (1, changes),
+            move |req| {
+                tx.send(req).unwrap();
+                async {}
+            },
+        ));
+        let (mut sender, connection) = h2::client::handshake(client).await.unwrap();
+        tokio::spawn(connection);
+        let connect = || {
+            http::Request::builder()
+                .method(http::Method::CONNECT)
+                .uri("example.com:443")
+                .body(())
+                .unwrap()
+        };
+        let (response, mut stream) = sender.send_request(connect(), false).unwrap();
+        let mut admitted = rx.recv().await.unwrap();
+        let mut reply = admitted
+            .send
+            .send_response(Response::new(()), false)
+            .unwrap();
+        let mut body = response.await.unwrap().into_body();
+        policy.send_replace(2);
+        if let Ok((late, _stream)) = sender.send_request(connect(), false) {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), late)
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+        }
+        assert!(rx.try_recv().is_err());
+        stream.send_data(Bytes::from_static(b"ping"), true).unwrap();
+        assert_eq!(admitted.recv.data().await.unwrap().unwrap(), "ping");
+        reply.send_data(Bytes::from_static(b"pong"), true).unwrap();
+        assert_eq!(body.data().await.unwrap().unwrap(), "pong");
+    }
+
     /// A stream sending many small DATA frames that the application has not yet read should
     /// never the h2 data frame budget. A control flow error will occur first by depleting the
     /// connection window.
@@ -318,6 +392,7 @@ mod tests {
         let (client, server) = tokio::io::duplex(1024 * 1024);
         let (_drain_trigger, drain) = drain::new();
         let (_force_tx, force_rx) = watch::channel(());
+        let (_policy_tx, policy_rx) = watch::channel(0);
         // Hold on to requests without reading their bodies, so all DATA frames stay buffered.
         let (req_tx, _req_rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(serve_connection(
@@ -326,6 +401,7 @@ mod tests {
             drain,
             force_rx,
             None,
+            (0, policy_rx),
             move |req: H2Request| {
                 let _ = req_tx.send(req);
                 async {}

@@ -251,6 +251,7 @@ async fn get_workload(
 
 #[derive(Clone)]
 pub(super) struct ProxyInputs {
+    policy: tls::policy::WorkloadTlsPolicyStore,
     cfg: Arc<config::Config>,
     connection_manager: ConnectionManager,
     pub state: DemandProxyState,
@@ -277,6 +278,7 @@ impl ProxyInputs {
         crl_manager: Option<Arc<tls::crl::CrlManager>>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            policy: state.policy.clone(),
             cfg,
             state,
             metrics,
@@ -447,6 +449,9 @@ pub enum Error {
 
     #[error("tls error: {0}")]
     Tls(#[from] tls::Error),
+
+    #[error("workload TLS policy changed during HBONE setup")]
+    StaleTlsPolicy,
 
     #[error("identity error: {0}")]
     Identity(#[from] identity::Error),

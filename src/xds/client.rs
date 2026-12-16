@@ -31,6 +31,9 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use crate::metrics::{IncrementRecorder, Recorder};
 use crate::strng::Strng;
+use crate::tls::policy::WorkloadTlsPolicyStore;
+use crate::xds::MESH_TLS_TYPE;
+use crate::xds::istio::workload::MeshTlsConfig;
 use crate::xds::metrics::{ConnectionTerminationReason, Metrics};
 use crate::xds::service::discovery::v3::Resource as ProtoResource;
 use crate::xds::service::discovery::v3::aggregated_discovery_service_client::AggregatedDiscoveryServiceClient;
@@ -215,7 +218,53 @@ impl<T: 'static + fmt::Debug + prost::Message + Default> RawHandler for HandlerW
     }
 }
 
+// This mandatory singleton is a transaction, unlike the per-resource HandlerWrapper.
+fn apply_mesh_tls(
+    store: &WorkloadTlsPolicyStore,
+    state: &mut State,
+    response: &DeltaDiscoveryResponse,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    use prost::Message;
+
+    ensure!(
+        response.removed_resources.is_empty(),
+        "mesh cannot be removed"
+    );
+    let [resource] = response.resources.as_slice() else {
+        anyhow::bail!(
+            "expected exactly one mesh resource, got {}",
+            response.resources.len()
+        );
+    };
+    ensure!(
+        resource.name == "mesh",
+        "unexpected resource name {:?}",
+        resource.name
+    );
+    ensure!(!resource.version.is_empty(), "missing mesh version");
+    ensure!(resource.ttl.is_none(), "mesh must not expire");
+    let payload = resource
+        .resource
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing mesh payload"))?;
+    ensure!(
+        payload.type_url == MESH_TLS_TYPE,
+        "unexpected mesh type {:?}",
+        payload.type_url
+    );
+    let config = MeshTlsConfig::decode(payload.value.as_slice())?;
+    store.install(config, resource.version.clone())?;
+    state.add_resource(
+        MESH_TLS_TYPE,
+        strng::literal!("mesh"),
+        strng::new(&resource.version),
+    );
+    Ok(())
+}
+
 pub struct Config {
+    mesh_tls: Option<WorkloadTlsPolicyStore>,
     address: String,
     tls_builder: Box<dyn tls::ControlPlaneClientCertProvider>,
     auth: identity::AuthSource,
@@ -276,6 +325,7 @@ impl Config {
         tls_builder: Box<dyn tls::ControlPlaneClientCertProvider>,
     ) -> Config {
         Config {
+            mesh_tls: None,
             address: config
                 .xds_address
                 .clone()
@@ -289,6 +339,11 @@ impl Config {
             alt_hostname: config.alt_xds_hostname.clone(),
             xds_headers: config.xds_headers.vec.clone(),
         }
+    }
+
+    pub(crate) fn watch_mesh_tls(mut self, store: WorkloadTlsPolicyStore) -> Self {
+        self.mesh_tls = Some(store);
+        self.watch(MESH_TLS_TYPE, true)
     }
 
     pub fn with_watched_handler<F>(self, type_url: Strng, f: impl Handler<F>) -> Config
@@ -536,7 +591,11 @@ impl AdsClient {
     }
 
     async fn run_loop(&mut self, backoff: Duration) -> Duration {
-        match self.run_internal().await {
+        let result = self.run_internal().await;
+        if let Some(store) = &self.config.mesh_tls {
+            store.disconnected();
+        }
+        match result {
             Err(e @ Error::Connection(_, _)) => {
                 // For connection errors, we add backoff
                 let backoff = std::cmp::min(MAX_BACKOFF, backoff * 2);
@@ -675,6 +734,9 @@ impl AdsClient {
         debug!("connected established");
 
         info!("Stream established");
+        if let Some(store) = &self.config.mesh_tls {
+            store.connected();
+        }
         loop {
             tokio::select! {
                 _demand_event = self.state.demand.recv() => {
@@ -716,7 +778,20 @@ impl AdsClient {
             removes = response.removed_resources.len(),
             "received response"
         );
-        let handler_response: Result<(), Vec<RejectedConfig>> =
+        let handler_response: Result<(), Vec<RejectedConfig>> = if type_url == MESH_TLS_TYPE
+            && let Some(store) = &self.config.mesh_tls
+        {
+            apply_mesh_tls(store, &mut self.state, &response).map_err(|reason| {
+                self.metrics.mesh_tls_rejections.inc();
+                let version = response
+                    .resources
+                    .first()
+                    .map(|r| &r.version)
+                    .unwrap_or(&response.system_version_info);
+                store.reject(version.clone(), reason.to_string());
+                vec![RejectedConfig::new(strng::literal!("mesh"), reason)]
+            })
+        } else {
             match self.config.handlers.get(&strng::new(&type_url)) {
                 Some(h) => h.handle(&mut self.state, response),
                 None => {
@@ -725,7 +800,8 @@ impl AdsClient {
                     // either send one with an error or not send one at all.
                     Ok(())
                 }
-            };
+            }
+        };
 
         let (response_type, error) = match handler_response {
             Err(rejects) => {
@@ -863,13 +939,116 @@ mod tests {
     use crate::test_helpers::{
         helpers::{self},
         test_default_workload,
-        xds::AdsServer,
+        xds::{AdsServer, mesh_response},
     };
 
     use super::*;
 
     const POLL_RATE: Duration = Duration::from_millis(2);
     const TEST_TIMEOUT: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn mesh_tls_transaction_and_reconnect() {
+        helpers::initialize_telemetry();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let (mut connections, client, state, mut ready) =
+                AdsServer::spawn_with_policy(true, true).await;
+            let task = tokio::spawn(client.run());
+            let mut conn = connections.recv().await.unwrap();
+            for _ in 0..3 {
+                let req = conn.rx.recv().await.unwrap();
+                if req.type_url == MESH_TLS_TYPE {
+                    assert!(req.resource_names_subscribe.is_empty());
+                    assert!(req.resource_names_unsubscribe.is_empty());
+                } else if req.type_url == AUTHORIZATION_TYPE {
+                    conn.tx
+                        .send(Ok(DeltaDiscoveryResponse {
+                            type_url: req.type_url,
+                            nonce: "auth".into(),
+                            ..Default::default()
+                        }))
+                        .await
+                        .unwrap();
+                } else {
+                    assert_eq!(req.resource_names_unsubscribe, ["*"]);
+                }
+            }
+            assert_eq!(conn.rx.recv().await.unwrap().response_nonce, "auth");
+            assert!(state.policy.snapshot().is_err());
+            assert!(ready.has_changed().is_ok());
+
+            let good = mesh_response("v1", Default::default());
+            let mut empty = good.clone();
+            empty.resources.clear();
+            let mut deletion = empty.clone();
+            deletion.removed_resources.push("mesh".into());
+            let mut mixed = good.clone();
+            mixed.removed_resources.push("mesh".into());
+            let mut duplicate = good.clone();
+            duplicate.resources.extend(good.resources.clone());
+            let mut name = good.clone();
+            name.resources[0].name = "other".into();
+            let mut wrong_type = good.clone();
+            wrong_type.resources[0].resource.as_mut().unwrap().type_url = ADDRESS_TYPE.to_string();
+            let mut corrupt = good.clone();
+            corrupt.resources[0].resource.as_mut().unwrap().value = vec![255];
+            for invalid in [empty, deletion, mixed, duplicate, name, wrong_type, corrupt] {
+                conn.tx.send(Ok(invalid)).await.unwrap();
+                assert!(conn.rx.recv().await.unwrap().error_detail.is_some());
+                assert!(state.policy.snapshot().is_err());
+                assert!(ready.has_changed().is_ok());
+            }
+            conn.tx.send(Ok(good.clone())).await.unwrap();
+            assert!(conn.rx.recv().await.unwrap().error_detail.is_none());
+            assert!(ready.changed().await.is_err());
+            let first = state.policy.snapshot().unwrap();
+            let invalid = mesh_response(
+                "bad",
+                MeshTlsConfig {
+                    min_protocol_version: 2,
+                    signature_algorithms: vec!["unknown".into()],
+                    ..Default::default()
+                },
+            );
+            conn.tx.send(Ok(invalid)).await.unwrap();
+            assert!(conn.rx.recv().await.unwrap().error_detail.is_some());
+            assert!(Arc::ptr_eq(&first, &state.policy.snapshot().unwrap()));
+            drop(conn);
+            let mut conn = connections.recv().await.unwrap();
+            let mut seen = false;
+            for _ in 0..3 {
+                let req = conn.rx.recv().await.unwrap();
+                if req.type_url == MESH_TLS_TYPE {
+                    seen = true;
+                    assert_eq!(req.initial_resource_versions["mesh"], "v1");
+                }
+            }
+            assert!(seen);
+            assert!(Arc::ptr_eq(&first, &state.policy.snapshot().unwrap()));
+            conn.tx.send(Ok(good)).await.unwrap();
+            assert!(conn.rx.recv().await.unwrap().error_detail.is_none());
+            assert_eq!(state.policy.generation(), first.generation);
+            let updated = mesh_response(
+                "v2",
+                MeshTlsConfig {
+                    min_protocol_version: 2,
+                    ..Default::default()
+                },
+            );
+            conn.tx.send(Ok(updated)).await.unwrap();
+            assert!(conn.rx.recv().await.unwrap().error_detail.is_none());
+            assert_eq!(state.policy.generation(), first.generation + 1);
+            conn.tx
+                .send(Ok(mesh_response("v3", Default::default())))
+                .await
+                .unwrap();
+            assert!(conn.rx.recv().await.unwrap().error_detail.is_none());
+            assert_eq!(state.policy.generation(), first.generation + 2);
+            task.abort();
+        })
+        .await
+        .unwrap();
+    }
 
     async fn verify_address(
         ip: IpAddr,

@@ -54,6 +54,27 @@ pub struct AdsConnection {
     pub rx: mpsc::Receiver<DeltaDiscoveryRequest>,
 }
 
+pub fn mesh_response(
+    version: &str,
+    config: xds::istio::workload::MeshTlsConfig,
+) -> DeltaDiscoveryResponse {
+    use prost::Message;
+    DeltaDiscoveryResponse {
+        nonce: version.into(),
+        type_url: xds::MESH_TLS_TYPE.to_string(),
+        resources: vec![xds::service::discovery::v3::Resource {
+            name: "mesh".into(),
+            version: version.into(),
+            resource: Some(prost_types::Any {
+                type_url: xds::MESH_TLS_TYPE.to_string(),
+                value: config.encode_to_vec(),
+            }),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }
+}
+
 impl AdsServer {
     pub async fn spawn(
         xds_on_demand: bool,
@@ -63,6 +84,49 @@ impl AdsServer {
         DemandProxyState,
         tokio::sync::watch::Receiver<()>,
     ) {
+        Self::spawn_with_policy(xds_on_demand, false).await
+    }
+
+    pub(crate) async fn spawn_with_policy(
+        xds_on_demand: bool,
+        required: bool,
+    ) -> (
+        mpsc::Receiver<AdsConnection>,
+        AdsClient,
+        DemandProxyState,
+        tokio::sync::watch::Receiver<()>,
+    ) {
+        let (rx, mut cfg) = Self::listen(80).await;
+        cfg.xds_on_demand = xds_on_demand;
+        let mut registry = Registry::default();
+        let metrics = xds::metrics::Metrics::new(sub_registry(&mut registry));
+        let (block_tx, block_rx) = tokio::sync::watch::channel(());
+        let proxy_metrics = Arc::new(crate::proxy::Metrics::new(&mut registry));
+        let state: Arc<RwLock<ProxyState>> = Arc::new(RwLock::new(ProxyState::new(None)));
+        let mut dstate = DemandProxyState::new(
+            state.clone(),
+            None,
+            ResolverConfig::default(),
+            ResolverOpts::default(),
+            proxy_metrics,
+        );
+        let store_updater = ProxyStateUpdater::new_no_fetch(state);
+        let tls_client_fetcher = Box::new(tls::ControlPlaneAuthentication::RootCert(
+            cfg.xds_root_cert.clone(),
+        ));
+        let mut ads = xds::Config::new(Arc::new(cfg), tls_client_fetcher)
+            .with_watched_handler::<XdsAddress>(xds::ADDRESS_TYPE, store_updater.clone())
+            .with_watched_handler::<XdsAuthorization>(xds::AUTHORIZATION_TYPE, store_updater);
+        if required {
+            dstate.policy = tls::policy::WorkloadTlsPolicyStore::new(true);
+            ads = ads.watch_mesh_tls(dstate.policy.clone());
+        }
+        let xds_client = ads.build(metrics, block_tx);
+
+        (rx, xds_client, dstate, block_rx)
+    }
+
+    pub async fn listen(port: u16) -> (mpsc::Receiver<AdsConnection>, crate::config::Config) {
         let (tx, rx) = mpsc::channel(100);
 
         let server = AdsServer { tx };
@@ -95,39 +159,13 @@ impl AdsServer {
             }
         });
 
-        let mut registry = Registry::default();
-        let istio_registry = sub_registry(&mut registry);
-        let metrics = xds::metrics::Metrics::new(istio_registry);
-
-        let (block_tx, block_rx) = tokio::sync::watch::channel(());
-
-        let mut cfg = test_config_with_port_xds_addr_and_root_cert(
-            80,
+        let cfg = test_config_with_port_xds_addr_and_root_cert(
+            port,
             Some(listener_addr_string),
             Some(root_cert),
             None,
         );
-        cfg.xds_on_demand = xds_on_demand;
-
-        let proxy_metrics = Arc::new(crate::proxy::Metrics::new(&mut registry));
-        let state: Arc<RwLock<ProxyState>> = Arc::new(RwLock::new(ProxyState::new(None)));
-        let dstate = DemandProxyState::new(
-            state.clone(),
-            None,
-            ResolverConfig::default(),
-            ResolverOpts::default(),
-            proxy_metrics,
-        );
-        let store_updater = ProxyStateUpdater::new_no_fetch(state);
-        let tls_client_fetcher = Box::new(tls::ControlPlaneAuthentication::RootCert(
-            cfg.xds_root_cert.clone(),
-        ));
-        let xds_client = xds::Config::new(Arc::new(cfg), tls_client_fetcher)
-            .with_watched_handler::<XdsAddress>(xds::ADDRESS_TYPE, store_updater.clone())
-            .with_watched_handler::<XdsAuthorization>(xds::AUTHORIZATION_TYPE, store_updater)
-            .build(metrics, block_tx);
-
-        (rx, xds_client, dstate, block_rx)
+        (rx, cfg)
     }
 }
 

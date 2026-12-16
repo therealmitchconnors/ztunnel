@@ -41,7 +41,40 @@ Rustls has support for plugging in various crypto providers to meet various need
 | [boring](https://github.com/cloudflare/boring)     | `--features tls-boring --no-default-features`  |
 | [openssl](https://github.com/tofay/rustls-openssl) | `--features tls-openssl --no-default-features` |
 
-In all options, only TLS 1.3 with cipher suites `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256` is used.
+By default ztunnel uses only TLS 1.3 with `TLS13_AES_256_GCM_SHA384` and `TLS13_AES_128_GCM_SHA256`.
+
+#### Workload meshMTLS discovery (opt-in)
+
+`MESH_TLS_POLICY_DISCOVERY` defaults to `false` (local TLS defaults, no meshMTLS enforcement).
+Enable it only after **every Istiod serving the revision** supports the delta ADS
+`type.googleapis.com/istio.workload.MeshTLSConfig` singleton named `mesh`.
+The setting applies to all inbound and outbound HBONE TLS on this ztunnel, including both
+legs of double HBONE. It does not change plaintext forwarding, PeerAuthentication, ADS or CA TLS.
+Static discovery alone cannot provide the mandatory policy.
+
+An enabled ztunnel needs a valid initial response before readiness or workload TLS, even with
+on-demand address discovery. There is no timeout fallback or on-disk policy. An empty **message**
+restores local defaults; an empty **response**, deletion or invalid field rejects the whole update.
+After initial acceptance, disconnects and NACKs retain the last accepted policy.
+**A rejected tightening is not enforced.** Check `meshTLS` in `/config_dump` for delivery status,
+applied version, effective algorithms, generation and rejection details, and monitor
+`istio_xds_mesh_tls_rejections_total`.
+
+* `minProtocolVersion` can disable TLS 1.2, never enable it without `TLS12_ENABLED=true`.
+* `cipherSuites` restricts TLS 1.2 only, to ECDHE-RSA or ECDHE-ECDSA with AES128-GCM-SHA256
+  or AES256-GCM-SHA384 in OpenSSL spelling. Entries are validated even if TLS 1.2 is inactive.
+* `ecdhCurves` accepts P-256, P-384 and X25519 on AWS-LC and ring, plus X25519MLKEM768
+  on AWS-LC. Local compliance restrictions take precedence.
+* `signatureAlgorithms` controls handshake verification and signing, not certificate-chain
+  or CRL signatures. AWS-LC and ring support ECDSA P-256/P-384, RSA-PSS RSAE and RSA-PKCS1
+  with SHA-256/384/512, and Ed25519. AWS-LC also supports ECDSA P-521, not P-521 ECDH.
+  At least one scheme must work with TLS 1.3; PKCS1 alone is invalid.
+
+Lists replace defaults in order. Unsupported or duplicate entries are rejected; BoringSSL and
+OpenSSL reject nonempty lists pending qualification. Acceptance does not guarantee compatible
+workload keys or peers. Roll out overlapping algorithms before removing old ones. New CONNECTs
+use the new generation; established streams may finish on the old one. Drain or restart separately
+if immediate termination is required. Disabling discovery during rollback loses enforcement.
 
 #### `boring` FIPS
 

@@ -16,7 +16,7 @@ use crate::identity::Identity;
 use std::error::Error;
 use std::fmt::{Debug, Display};
 
-use crate::tls::lib::provider;
+use crate::tls::policy::WorkloadTlsPolicy;
 use crate::tls::{ServerCertProvider, TlsError};
 use futures_util::TryFutureExt;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -55,11 +55,20 @@ impl<F: ServerCertProvider> InboundAcceptor<F> {
 pub(super) struct TrustDomainVerifier {
     base: Arc<dyn ClientCertVerifier>,
     trust_domain: Option<Strng>,
+    policy: Arc<WorkloadTlsPolicy>,
 }
 
 impl TrustDomainVerifier {
-    pub fn new(base: Arc<dyn ClientCertVerifier>, trust_domain: Option<Strng>) -> Arc<Self> {
-        Arc::new(Self { base, trust_domain })
+    pub fn new(
+        base: Arc<dyn ClientCertVerifier>,
+        trust_domain: Option<Strng>,
+        policy: Arc<WorkloadTlsPolicy>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            base,
+            trust_domain,
+            policy,
+        })
     }
 
     fn verify_trust_domain(&self, client_cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
@@ -96,8 +105,16 @@ impl TrustDomainVerifier {
     }
 }
 
-// Implement our custom ClientCertVerifier logic. We only want to add an extra check, but
-// need a decent amount of boilerplate to do so.
+fn check_signature_scheme(
+    policy: &WorkloadTlsPolicy,
+    scheme: SignatureScheme,
+) -> Result<(), rustls::Error> {
+    if !policy.schemes.contains(&scheme) {
+        return Err(rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme.into());
+    }
+    Ok(())
+}
+
 impl ClientCertVerifier for TrustDomainVerifier {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         self.base.root_hint_subjects()
@@ -122,6 +139,7 @@ impl ClientCertVerifier for TrustDomainVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        check_signature_scheme(&self.policy, dss.scheme)?;
         self.base.verify_tls12_signature(message, cert, dss)
     }
 
@@ -131,11 +149,12 @@ impl ClientCertVerifier for TrustDomainVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        check_signature_scheme(&self.policy, dss.scheme)?;
         self.base.verify_tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.base.supported_verify_schemes()
+        self.policy.schemes.clone()
     }
 }
 
@@ -195,6 +214,7 @@ pub struct IdentityVerifier {
     pub(super) roots: Arc<RootCertStore>,
     pub(super) identity: ServerIdentityMatch,
     pub(super) crl_manager: Option<Arc<crate::tls::crl::CrlManager>>,
+    pub(super) policy: Arc<WorkloadTlsPolicy>,
 }
 
 /// Maps `rustls-webpki` errors to `rustls::Error`.
@@ -363,19 +383,18 @@ impl ServerCertVerifier for IdentityVerifier {
         Ok(ServerCertVerified::assertion())
     }
 
-    // Rest use the default implementations
-
     fn verify_tls12_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        check_signature_scheme(&self.policy, dss.scheme)?;
         rustls::crypto::verify_tls12_signature(
             message,
             cert,
             dss,
-            &provider().signature_verification_algorithms,
+            &self.policy.provider.signature_verification_algorithms,
         )
     }
 
@@ -385,18 +404,17 @@ impl ServerCertVerifier for IdentityVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        check_signature_scheme(&self.policy, dss.scheme)?;
         rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
-            &provider().signature_verification_algorithms,
+            &self.policy.provider.signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.policy.schemes.clone()
     }
 }
 
@@ -416,6 +434,7 @@ mod tests {
         TrustDomainVerifier {
             base: rustls::server::WebPkiClientVerifier::no_client_auth(),
             trust_domain: trust_domain.map(Into::into),
+            policy: WorkloadTlsPolicy::baseline(),
         }
     }
 
@@ -561,5 +580,200 @@ mod tests {
         handshake_identity(&server, &no_uri, server_id)
             .await
             .unwrap_err();
+    }
+}
+
+#[cfg(all(test, any(feature = "tls-ring", feature = "tls-aws-lc")))]
+mod policy_tests {
+    use super::*;
+    use crate::tls::WorkloadCertificate;
+    use crate::xds::istio::workload::MeshTlsConfig;
+    use rcgen::{
+        CertificateParams, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+    };
+    use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
+    use tokio_rustls::TlsAcceptor;
+
+    fn certificates() -> (WorkloadCertificate, WorkloadCertificate) {
+        let [p256, p384] = issue([&PKCS_ECDSA_P256_SHA256, &PKCS_ECDSA_P384_SHA384]);
+        (p256, p384)
+    }
+
+    fn issue<const N: usize>(
+        algorithms: [&'static rcgen::SignatureAlgorithm; N],
+    ) -> [WorkloadCertificate; N] {
+        // Sign both leaves with P-384. A P-256-only handshake policy must still trust the chain.
+        let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let mut ca = CertificateParams::default();
+        ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let root = ca.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::from_params(&ca, &ca_key);
+        algorithms.map(|alg| {
+            let key = KeyPair::generate_for(alg).unwrap();
+            let mut params = CertificateParams::default();
+            params.subject_alt_names = vec![rcgen::SanType::URI(
+                "spiffe://cluster.local/ns/app/sa/test".try_into().unwrap(),
+            )];
+            let cert = params.signed_by(&key, &issuer).unwrap();
+            WorkloadCertificate::from_der(key.serialized_der(), cert.der(), root.der()).unwrap()
+        })
+    }
+
+    async fn negotiate(
+        server: &WorkloadCertificate,
+        server_policy: Arc<WorkloadTlsPolicy>,
+        client: &WorkloadCertificate,
+        client_policy: Arc<WorkloadTlsPolicy>,
+    ) -> io::Result<(ProtocolVersion, NamedGroup, CipherSuite)> {
+        let acceptor = TlsAcceptor::from(Arc::new(
+            server
+                .server_config_with_policy(None, server_policy)
+                .unwrap(),
+        ));
+        let connector = client
+            .outbound_connector_with_policy(vec![server.identity().unwrap()], None, client_policy)
+            .unwrap();
+        let (a, b) = tokio::io::duplex(65536);
+        let (accepted, _) = tokio::try_join!(acceptor.accept(a), connector.connect(b))?;
+        let (_, conn) = accepted.get_ref();
+        assert_eq!(conn.alpn_protocol(), Some(b"h2".as_slice()));
+        Ok((
+            conn.protocol_version().unwrap(),
+            conn.negotiated_key_exchange_group().unwrap().name(),
+            conn.negotiated_cipher_suite().unwrap().suite(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn handshake_signature_policy_applies_to_both_keys_and_both_peers() {
+        let (p256, p384) = certificates();
+        let strict = Arc::new(
+            WorkloadTlsPolicy::compile(MeshTlsConfig {
+                signature_algorithms: vec!["ecdsa_secp256r1_sha256".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let default = WorkloadTlsPolicy::baseline();
+        negotiate(&p256, strict.clone(), &p256, strict.clone())
+            .await
+            .unwrap();
+        negotiate(&p384, default.clone(), &p384, default.clone())
+            .await
+            .unwrap();
+        for (server, client) in [(&p256, &p384), (&p384, &p256)] {
+            negotiate(server, strict.clone(), client, default.clone())
+                .await
+                .unwrap_err();
+            negotiate(server, default.clone(), client, strict.clone())
+                .await
+                .unwrap_err();
+        }
+    }
+
+    #[cfg(feature = "tls-aws-lc")]
+    #[tokio::test]
+    async fn p521_handshake_and_key_rotation() {
+        let [p521, rsa, replacement] = issue([
+            &rcgen::PKCS_ECDSA_P521_SHA512,
+            &rcgen::PKCS_RSA_SHA256,
+            &rcgen::PKCS_ECDSA_P521_SHA512,
+        ]);
+        let policy = Arc::new(
+            WorkloadTlsPolicy::compile(MeshTlsConfig {
+                min_protocol_version: 2,
+                signature_algorithms: vec!["ecdsa_secp521r1_sha512".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        for leaf in [&p521, &replacement] {
+            let (version, group, _) = negotiate(leaf, policy.clone(), &p521, policy.clone())
+                .await
+                .unwrap();
+            assert_eq!(version, ProtocolVersion::TLSv1_3);
+            assert_ne!(group, NamedGroup::secp521r1);
+            negotiate(&rsa, policy.clone(), leaf, policy.clone())
+                .await
+                .unwrap_err();
+        }
+        // TLS 1.3 must skip PKCS1 even when configured ahead of PSS.
+        let rsa_policy = Arc::new(
+            WorkloadTlsPolicy::compile(MeshTlsConfig {
+                min_protocol_version: 2,
+                signature_algorithms: vec!["rsa_pkcs1_sha256".into(), "rsa_pss_rsae_sha256".into()],
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        negotiate(&rsa, rsa_policy.clone(), &rsa, rsa_policy)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn negotiated_group_is_constrained_on_both_sides() {
+        if *crate::PQC_ENABLED {
+            return;
+        }
+        let (cert, _) = certificates();
+        let policy = |group: &str| {
+            Arc::new(
+                WorkloadTlsPolicy::compile(MeshTlsConfig {
+                    min_protocol_version: 2,
+                    ecdh_curves: vec![group.into()],
+                    ..Default::default()
+                })
+                .unwrap(),
+            )
+        };
+        let (version, group, _) = negotiate(&cert, policy("P-384"), &cert, policy("P-384"))
+            .await
+            .unwrap();
+        assert_eq!(version, ProtocolVersion::TLSv1_3);
+        assert_eq!(group, NamedGroup::secp384r1);
+        negotiate(&cert, policy("P-384"), &cert, policy("P-256"))
+            .await
+            .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn tls12_peer_observes_mesh_cipher_list_and_protocol_floor() {
+        if !*crate::TLS12_ENABLED || *crate::PQC_ENABLED {
+            return;
+        }
+        let (cert, _) = certificates();
+        let tls12 = |suite: &str| {
+            let mut policy = WorkloadTlsPolicy::compile(MeshTlsConfig {
+                cipher_suites: vec![suite.into()],
+                ..Default::default()
+            })
+            .unwrap();
+            // Simulate a TLS 1.2-only peer without mutating process-wide settings.
+            policy.versions = vec![&rustls::version::TLS12];
+            Arc::new(policy)
+        };
+        let aes128 = tls12("ECDHE-ECDSA-AES128-GCM-SHA256");
+        let aes256 = tls12("ECDHE-ECDSA-AES256-GCM-SHA384");
+        let tls13 = Arc::new(
+            WorkloadTlsPolicy::compile(MeshTlsConfig {
+                min_protocol_version: 2,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (version, _, suite) = negotiate(&cert, aes128.clone(), &cert, aes128.clone())
+            .await
+            .unwrap();
+        assert_eq!(version, ProtocolVersion::TLSv1_2);
+        assert_eq!(suite, CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256);
+        for incompatible in [aes256, tls13] {
+            negotiate(&cert, incompatible.clone(), &cert, aes128.clone())
+                .await
+                .unwrap_err();
+            negotiate(&cert, aes128.clone(), &cert, incompatible)
+                .await
+                .unwrap_err();
+        }
     }
 }

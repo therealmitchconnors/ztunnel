@@ -564,6 +564,9 @@ impl ProxyState {
 /// on-demand.
 #[derive(serde::Serialize, Clone)]
 pub struct DemandProxyState {
+    #[serde(rename = "meshTLS")]
+    pub(crate) policy: tls::policy::WorkloadTlsPolicyStore,
+
     #[serde(flatten)]
     state: Arc<RwLock<ProxyState>>,
 
@@ -621,6 +624,7 @@ impl DemandProxyState {
         *rb.options_mut() = dns_resolver_opts;
         let dns_resolver = rb.build().expect("dns resolver config should be valid");
         Self {
+            policy: Default::default(),
             state,
             demand,
             dns_resolver,
@@ -1230,6 +1234,15 @@ impl ProxyStateManager {
         awaiting_ready: tokio::sync::watch::Sender<()>,
         cert_manager: Arc<SecretManager>,
     ) -> anyhow::Result<ProxyStateManager> {
+        let policy = tls::policy::WorkloadTlsPolicyStore::new(config.mesh_tls_policy_discovery);
+        if config.mesh_tls_policy_discovery {
+            anyhow::ensure!(
+                config.xds_address.is_some(),
+                "MESH_TLS_POLICY_DISCOVERY requires an ADS server"
+            );
+        } else {
+            tracing::info!("meshMTLS discovery inactive; using local workload TLS defaults");
+        }
         let cert_fetcher = cert_fetcher::new(&config, cert_manager);
         let state: Arc<RwLock<ProxyState>> = Arc::new(RwLock::new(ProxyState::new(
             config.local_node.as_ref().map(strng::new),
@@ -1239,12 +1252,13 @@ impl ProxyStateManager {
             let tls_client_fetcher = Box::new(tls::ControlPlaneAuthentication::RootCert(
                 config.xds_root_cert.clone(),
             ));
-            Some(
-                xds::Config::new(config.clone(), tls_client_fetcher)
-                    .with_watched_handler::<XdsAddress>(xds::ADDRESS_TYPE, updater.clone())
-                    .with_watched_handler::<XdsAuthorization>(xds::AUTHORIZATION_TYPE, updater)
-                    .build(xds_metrics, awaiting_ready),
-            )
+            let mut ads = xds::Config::new(config.clone(), tls_client_fetcher)
+                .with_watched_handler::<XdsAddress>(xds::ADDRESS_TYPE, updater.clone())
+                .with_watched_handler::<XdsAuthorization>(xds::AUTHORIZATION_TYPE, updater);
+            if config.mesh_tls_policy_discovery {
+                ads = ads.watch_mesh_tls(policy.clone());
+            }
+            Some(ads.build(xds_metrics, awaiting_ready))
         } else {
             None
         };
@@ -1258,16 +1272,15 @@ impl ProxyStateManager {
             local_client.run().await?;
         }
         let demand = xds_client.as_ref().and_then(AdsClient::demander);
-        Ok(ProxyStateManager {
-            xds_client,
-            state: DemandProxyState::new(
-                state,
-                demand,
-                config.dns_resolver_cfg.clone(),
-                config.dns_resolver_opts.clone(),
-                proxy_metrics,
-            ),
-        })
+        let mut state = DemandProxyState::new(
+            state,
+            demand,
+            config.dns_resolver_cfg.clone(),
+            config.dns_resolver_opts.clone(),
+            proxy_metrics,
+        );
+        state.policy = policy;
+        Ok(ProxyStateManager { xds_client, state })
     }
 
     pub fn state(&self) -> DemandProxyState {

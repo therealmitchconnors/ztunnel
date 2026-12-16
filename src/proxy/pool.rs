@@ -37,7 +37,7 @@ use crate::config;
 use flurry;
 
 use crate::proxy::h2::H2Stream;
-use crate::proxy::h2::client::{H2ConnectClient, WorkloadKey};
+use crate::proxy::h2::client::{H2ConnectClient, TunnelPolicy, WorkloadKey};
 use pingora_pool;
 
 // A relatively nonstandard HTTP/2 connection pool designed to allow multiplexing proxied workload connections
@@ -83,11 +83,17 @@ impl ConnSpawner {
         &self,
         key: WorkloadKey,
         deadline: Option<Instant>,
+        policy: &TunnelPolicy,
     ) -> Result<H2ConnectClient, Error> {
         debug!("spawning new pool conn for {}", key);
 
         let cert = self.local_workload.fetch_certificate().await?;
-        let connector = cert.outbound_connector(key.dst_id.clone(), self.crl_manager.clone())?;
+        drop(policy.current(&key)?);
+        let connector = cert.outbound_connector_with_policy(
+            key.dst_id.clone(),
+            self.crl_manager.clone(),
+            policy.snapshot.clone(),
+        )?;
         let connect_timeout = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         let tcp_stream =
             super::freebind_connect(None, key.dst, self.socket_factory.as_ref(), connect_timeout)
@@ -162,7 +168,12 @@ impl PoolState {
     //
     // Note that this simply removes the client ref from this pool - if other things hold client/streamrefs refs,
     // they must also drop those before the underlying connection is fully closed.
-    fn maybe_checkin_conn(&self, conn: H2ConnectClient, pool_key: pingora_pool::ConnectionMeta) {
+    fn maybe_checkin_conn(
+        &self,
+        conn: H2ConnectClient,
+        pool_key: pingora_pool::ConnectionMeta,
+        mut changes: watch::Receiver<u64>,
+    ) {
         if conn.will_be_at_max_streamcount() {
             debug!(
                 "checked out connection for {:?} is now at max streamcount; removing from pool",
@@ -178,9 +189,13 @@ impl PoolState {
         tokio::spawn(
             async move {
                 debug!("starting an idle timeout for connection {:?}", pool_key_ref);
-                pool_ref
-                    .idle_timeout(&pool_key_ref, Some(release_timeout), evict, rx, pickup)
-                    .await;
+                tokio::select! {
+                    biased;
+                    _ = pool_ref.idle_timeout(&pool_key_ref, Some(release_timeout), evict, rx, pickup) => {}
+                    // Retire just this checked-in handle, not the connection driver: active
+                    // streams remain usable until their owners drop them.
+                    _ = changes.changed() => pool_ref.pop_closed(&pool_key_ref),
+                }
                 debug!(
                     "connection {:?} was removed/checked out/timed out of the pool",
                     pool_key_ref
@@ -228,6 +243,7 @@ impl PoolState {
         workload_key: &WorkloadKey,
         pool_key: &pingora_pool::ConnectionMeta,
         deadline: Option<Instant>,
+        policy: &TunnelPolicy,
     ) -> Result<H2ConnectClient, Error> {
         let exist_conn_lock = {
             let guard = self.established_conn_writelock.guard();
@@ -248,6 +264,7 @@ impl PoolState {
             pool_key
         );
         let _conn_lock = exist_conn_lock.as_ref().lock().await;
+        drop(policy.current(workload_key)?);
 
         trace!(
             "checkout - got writelock for conn with key {} and hash {:?}",
@@ -272,7 +289,7 @@ impl PoolState {
                     debug!("new connection needed for {}", workload_key);
                     break self
                         .spawner
-                        .new_pool_conn(workload_key.clone(), deadline)
+                        .new_pool_conn(workload_key.clone(), deadline, policy)
                         .await?;
                 }
             };
@@ -280,7 +297,12 @@ impl PoolState {
 
         // For any connection, we will check in a copy and return the other unless its already maxed out
         // TODO: in the future, we can keep track of these and start to use them once they finish some streams.
-        self.maybe_checkin_conn(returned_connection.clone(), pool_key.clone());
+        let _generation = policy.current(workload_key)?;
+        self.maybe_checkin_conn(
+            returned_connection.clone(),
+            pool_key.clone(),
+            policy.changes.clone(),
+        );
         Ok(returned_connection)
     }
 }
@@ -334,23 +356,24 @@ impl WorkloadHBONEPool {
         }
     }
 
-    pub async fn send_request_pooled(
+    pub(crate) async fn send_request_pooled(
         &self,
         workload_key: &WorkloadKey,
         request: http::Request<()>,
         deadline: Option<Instant>,
+        policy: &TunnelPolicy,
     ) -> Result<(H2Stream, Option<Baggage>), Error> {
         let mut connection = super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::PoolWait,
-            self.connect(workload_key, deadline),
+            self.connect(workload_key, deadline, policy),
         )
         .await?;
 
         super::with_deadline(
             deadline,
             super::HBONEHandshakeStage::Connect,
-            connection.send_request(request),
+            connection.send_request(request, policy),
         )
         .await
     }
@@ -365,6 +388,7 @@ impl WorkloadHBONEPool {
         &self,
         workload_key: &WorkloadKey,
         deadline: Option<Instant>,
+        policy: &TunnelPolicy,
     ) -> Result<H2ConnectClient, Error> {
         trace!("pool connect START");
         // TODO BML this may not be collision resistant, or a fast hash. It should be resistant enough for workloads tho.
@@ -379,7 +403,7 @@ impl WorkloadHBONEPool {
                 .fetch_add(1, Ordering::SeqCst),
         );
         self.state
-            .checkout_conn_under_writelock(workload_key, &pool_key, deadline)
+            .checkout_conn_under_writelock(workload_key, &pool_key, deadline, policy)
             .await
     }
 }
@@ -424,7 +448,17 @@ mod test {
     use crate::state::workload;
     use crate::state::{DemandProxyState, ProxyState, WorkloadInfo};
     use crate::test_helpers::test_default_workload;
+    use crate::tls::policy::WorkloadTlsPolicyStore;
+    use crate::xds::istio::workload::MeshTlsConfig;
     use ztunnel::test_helpers::*;
+
+    fn baseline() -> &'static TunnelPolicy {
+        static STORE: std::sync::LazyLock<WorkloadTlsPolicyStore> =
+            std::sync::LazyLock::new(Default::default);
+        static POLICY: std::sync::LazyLock<TunnelPolicy> =
+            std::sync::LazyLock::new(|| TunnelPolicy::new(&STORE).unwrap());
+        &POLICY
+    }
 
     macro_rules! assert_opens_drops {
         ($srv:expr_2021, $open:expr_2021, $drops:expr_2021) => {
@@ -472,6 +506,78 @@ mod test {
         assert_opens_drops!(srv, 1, 1);
     }
 
+    #[tokio::test]
+    async fn tls_update_retires_handles_but_preserves_active_streams() {
+        let (pool, mut srv) = setup_test(10).await;
+        let store = WorkloadTlsPolicyStore::default();
+        let old = TunnelPolicy::new(&store).unwrap();
+        let mut key = key(&srv, 2);
+        let (stream, _) = pool
+            .send_request_pooled(&key, connect_req(srv.addr), None, &old)
+            .await
+            .unwrap();
+        let mut stream = TokioH2Stream::new(stream);
+        let mut greeting = [0; 8];
+        stream.read_exact(&mut greeting).await.unwrap();
+        let mut checked_out = pool.connect(&key, None, &old).await.unwrap();
+
+        store.install(Default::default(), "same".into()).unwrap();
+        drop(pool.connect(&key, None, &old).await.unwrap());
+        assert_opens_drops!(srv, 1, 0);
+
+        let config = MeshTlsConfig {
+            min_protocol_version: 2,
+            ..Default::default()
+        };
+        store.install(config, "new".into()).unwrap();
+        assert!(
+            checked_out
+                .send_request(connect_req(srv.addr), &old)
+                .await
+                .is_err()
+        );
+        assert!(pool.connect(&key, None, &old).await.is_err());
+        drop(checked_out);
+
+        let new = TunnelPolicy::new(&store).unwrap();
+        key.policy_generation = new.snapshot.generation;
+        let _fresh = pool
+            .send_request_pooled(&key, connect_req(srv.addr), None, &new)
+            .await
+            .unwrap();
+        assert_opens_drops!(srv, 2, 0);
+        stream.write_all(b"test").await.unwrap();
+        let mut echo = [0; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"test");
+        drop(stream);
+        assert_opens_drops!(srv, 2, 1);
+    }
+
+    #[tokio::test]
+    async fn tls_update_evicts_idle_connections_without_a_checkout() {
+        let (pool, mut srv) = setup_test(3).await;
+        let store = WorkloadTlsPolicyStore::default();
+        let policy = TunnelPolicy::new(&store).unwrap();
+        let key = key(&srv, 2);
+        drop(
+            pool.send_request_pooled(&key, connect_req(srv.addr), None, &policy)
+                .await
+                .unwrap(),
+        );
+        assert_opens_drops!(srv, 1, 0);
+        store
+            .install(
+                MeshTlsConfig {
+                    min_protocol_version: 2,
+                    ..Default::default()
+                },
+                "new".into(),
+            )
+            .unwrap();
+        assert_opens_drops!(srv, 1, 1);
+    }
+
     /// This is really a test for TokioH2Stream, but its nicer here because we have access to
     /// streams.
     /// Most important, we make sure there are no panics.
@@ -490,7 +596,7 @@ mod test {
         };
 
         let (c, _baggage) = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), req(), None, baseline())
             .await
             .unwrap();
         let mut c = TokioH2Stream::new(c);
@@ -689,7 +795,7 @@ mod test {
             let start = Instant::now();
 
             let c1 = pool
-                .send_request_pooled(&key.clone(), req(), None)
+                .send_request_pooled(&key.clone(), req(), None, baseline())
                 .instrument(tracing::debug_span!("client", request = req_num))
                 .await
                 .expect("connect should succeed");
@@ -721,7 +827,7 @@ mod test {
         let start = Instant::now();
 
         let _c1 = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), req(), None, baseline())
             .await
             .expect("connect should succeed");
         debug!(
@@ -748,7 +854,7 @@ mod test {
         let start = Instant::now();
 
         let c1 = pool
-            .send_request_pooled(&key.clone(), req(), None)
+            .send_request_pooled(&key.clone(), req(), None, baseline())
             .await
             .unwrap();
         debug!(
@@ -950,7 +1056,7 @@ mod test {
         let deadline = start + Duration::from_millis(200);
         let res = tokio::time::timeout(
             Duration::from_secs(5),
-            pool.send_request_pooled(&key, connect_req(dst), Some(deadline)),
+            pool.send_request_pooled(&key, connect_req(dst), Some(deadline), baseline()),
         )
         .await
         .expect("the deadline must end the request, not the test timeout");
@@ -977,7 +1083,10 @@ mod test {
     async fn deadline_bounds_an_unanswered_connect() {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_connect_server(None).await;
-        let conn = pool.connect(&key_to(addr, 2), None).await.unwrap();
+        let conn = pool
+            .connect(&key_to(addr, 2), None, baseline())
+            .await
+            .unwrap();
 
         let (err, took) = send_with_deadline(&pool, addr).await;
         assert!(
@@ -1036,6 +1145,7 @@ mod test {
 
     fn key_to(dst: SocketAddr, ip: u8) -> WorkloadKey {
         WorkloadKey {
+            policy_generation: 0,
             src_id: Identity::default(),
             dst_id: vec![Identity::default()],
             src: IpAddr::from([127, 0, 0, ip]),
@@ -1047,7 +1157,10 @@ mod test {
     async fn failed_connect_releases_stream_count() {
         let (pool, _srv) = setup_test(3).await;
         let addr = spawn_connect_server(Some(hyper::StatusCode::FORBIDDEN)).await;
-        let conn = pool.connect(&key_to(addr, 2), None).await.unwrap();
+        let conn = pool
+            .connect(&key_to(addr, 2), None, baseline())
+            .await
+            .unwrap();
 
         let (err, _) = send_with_deadline(&pool, addr).await;
         assert!(
@@ -1082,7 +1195,7 @@ mod test {
                 let b = barrier.clone();
                 tokio::spawn(async move {
                     b.wait().await;
-                    p.connect(&key, None).await
+                    p.connect(&key, None, baseline()).await
                 })
             });
             let res =
@@ -1102,12 +1215,12 @@ mod test {
         let addr = listener.local_addr().unwrap();
         let key = key_to(addr, 2);
 
-        let mut first = Box::pin(pool.connect(&key, None));
+        let mut first = Box::pin(pool.connect(&key, None, baseline()));
         let stalled_socket = tokio::select! {
             _ = &mut first => panic!("connect unexpectedly completed"),
             accepted = listener.accept() => accepted.unwrap().0,
         };
-        let mut second = Box::pin(pool.connect(&key, None));
+        let mut second = Box::pin(pool.connect(&key, None, baseline()));
         assert!(futures::poll!(&mut second).is_pending());
 
         // Cancellation must release the key and wake the queued connect without
@@ -1136,7 +1249,7 @@ mod test {
         let key = key_to(addr, 2);
         tokio::spawn(async move {
             let _ = holder
-                .send_request_pooled(&key, connect_req(addr), None)
+                .send_request_pooled(&key, connect_req(addr), None, baseline())
                 .await;
         });
         tokio::time::sleep(Duration::from_millis(50)).await;

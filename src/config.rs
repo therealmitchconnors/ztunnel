@@ -54,6 +54,7 @@ const CLUSTER_DOMAIN: &str = "CLUSTER_DOMAIN";
 const LOCAL_XDS_PATH: &str = "LOCAL_XDS_PATH";
 const LOCAL_XDS: &str = "LOCAL_XDS";
 const XDS_ON_DEMAND: &str = "XDS_ON_DEMAND";
+const MESH_TLS_POLICY_DISCOVERY: &str = "MESH_TLS_POLICY_DISCOVERY";
 const XDS_ADDRESS: &str = "XDS_ADDRESS";
 const PREFERED_SERVICE_NAMESPACE: &str = "PREFERED_SERVICE_NAMESPACE";
 const CA_ADDRESS: &str = "CA_ADDRESS";
@@ -301,6 +302,8 @@ pub struct Config {
     pub local_xds_config: Option<ConfigSource>,
     /// If true, on-demand XDS will be used
     pub xds_on_demand: bool,
+    /// Require a workload TLS policy from Istiod before accepting workload traffic.
+    pub mesh_tls_policy_discovery: bool,
 
     /// If true, then use builtin fake CA with self-signed certificates.
     pub fake_ca: bool,
@@ -921,6 +924,7 @@ pub fn construct_config(pc: ProxyConfig) -> Result<Config, Error> {
         ecc_curve: parse::<EccCurve>(ECC_CURVE)?.unwrap_or_default(),
         local_xds_config,
         xds_on_demand: parse_default(XDS_ON_DEMAND, false)?,
+        mesh_tls_policy_discovery: parse_default(MESH_TLS_POLICY_DISCOVERY, false)?,
         proxy_metadata: pc.proxy_metadata,
 
         fake_ca,
